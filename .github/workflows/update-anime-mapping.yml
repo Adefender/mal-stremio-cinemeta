@@ -26,10 +26,19 @@ jobs:
             "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json" \
             -o data/anime-list-mini.json
 
+      # The MAL -> IMDb resolver (app/services/cinemeta_resolver.py) reads the
+      # full list. Download to a temp file so a failed download or bad JSON
+      # never replaces the committed copy.
+      - name: Fetch anime-list-full.json
+        run: |
+          curl -fsSL \
+            "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json" \
+            -o /tmp/anime-list-full.json
+
       - name: Validate JSON
         run: |
           python - <<'EOF'
-          import json, sys
+          import json, shutil, sys
 
           with open("data/anime-list-mini.json") as f:
               data = json.load(f)
@@ -45,6 +54,24 @@ jobs:
               sys.exit(1)
 
           print(f"OK: {len(data)} entries, {len(sample)} with mal_id+kitsu_id")
+
+          with open("/tmp/anime-list-full.json") as f:
+              full = json.load(f)
+
+          if not isinstance(full, list):
+              print("ERROR: anime-list-full.json is not a JSON array", file=sys.stderr)
+              sys.exit(1)
+
+          with_imdb = [
+              e for e in full
+              if isinstance(e, dict) and e.get("mal_id") and e.get("imdb_id")
+          ]
+          if len(with_imdb) < 5000:
+              print("ERROR: anime-list-full.json looks incomplete", file=sys.stderr)
+              sys.exit(1)
+
+          shutil.copyfile("/tmp/anime-list-full.json", "anime-list-full.json")
+          print(f"OK: full list {len(full)} entries, {len(with_imdb)} with mal_id+imdb_id")
           EOF
 
       - name: Create Pull Request

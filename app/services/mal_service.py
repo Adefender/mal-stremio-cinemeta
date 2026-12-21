@@ -1,4 +1,5 @@
 import ast
+import asyncio
 import os
 import re
 import urllib.parse
@@ -26,7 +27,7 @@ from app.lib.content_sync import (
 )
 from app.lib.metadata import parse_background, to_stremio_genres
 from app.routes import manifest
-from app.services.cinemeta_resolver import resolve_mal_to_imdb
+from app.services.cinemeta_resolver import resolve_mal_to_imdb, resolve_many
 from config import Config
 
 MAL_CALLBACK_URL = f"{Config.PROTOCOL}://{Config.REDIRECT_URL}/callback"
@@ -266,6 +267,32 @@ class MalService:
 
         return any(g and g.lower() == formatted.lower() for g in anime.genres)
 
+    @staticmethod
+    def _imdb_lookup_args(anime: Anime) -> dict:
+        """Arguments for resolve_mal_to_imdb built from a MAL anime item."""
+        title = anime.title
+        return {
+            "mal_id": anime.id,
+            "title": title.english or title.canonical or "",
+            "alt_titles": [
+                title.canonical,
+                *(title.synonyms or []),
+                title.japanese,
+            ],
+            "year": anime.start_date.year if anime.start_date else None,
+            "media_type": str(anime.media_type or "").strip().lower(),
+        }
+
+    async def prefetch_imdb_ids(self, anime_list: list[Anime]) -> None:
+        """
+        Resolve the IMDb IDs of a whole catalog page in parallel, off the
+        event loop, so to_stremio_meta() only reads the resolver cache.
+        """
+        entries = [self._imdb_lookup_args(anime) for anime in anime_list if anime.id]
+
+        if entries:
+            await asyncio.to_thread(resolve_many, entries)
+
     def to_stremio_meta(
         self,
         *,
@@ -286,38 +313,11 @@ class MalService:
         formatted_content_id = None
 
         if content_id := anime.id:
-            mal_title = (
-                anime.title.english
-                or anime.title.canonical
-                or ""
-            )
+            imdb_id = resolve_mal_to_imdb(**self._imdb_lookup_args(anime))
 
-            mal_year = None
-
-            if anime.start_date:
-                mal_year = anime.start_date.year
-
-            mal_media_type = (
-                str(anime.media_type or "")
-                .strip()
-                .lower()
-            )
-
-            imdb_id = resolve_mal_to_imdb(
-                content_id,
-                title=mal_title,
-                year=mal_year,
-                media_type=mal_media_type,
-            )
-
-            if imdb_id:
-                formatted_content_id = imdb_id
-            else:
-                # Fall back to the original MAL ID format
-                # when Fribb has no IMDb mapping.
-                formatted_content_id = (
-                    f"{config.MAL_ID_PREFIX}{content_id}"
-                )
+            # Fall back to the original MAL ID format when no IMDb/Cinemeta
+            # match was found.
+            formatted_content_id = imdb_id or f"{config.MAL_ID_PREFIX}{content_id}"
 
         title = anime.title.english or anime.title.canonical
         synopsis = anime.synopsis
