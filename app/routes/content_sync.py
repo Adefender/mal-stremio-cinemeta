@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import urllib.parse
 from typing import Optional
 
@@ -16,8 +17,8 @@ from app.app import get_app
 from app.lib.content_sync import UpdateStatus, handle_content_id
 from app.routes.manifest import MANIFEST
 from app.routes.utils import log_error, respond_with
-from app.services.db import get_valid_user
 from app.services.cinemeta_resolver import resolve_cinemeta_episode
+from app.services.db import get_valid_user
 
 content_sync_bp = Blueprint("content_sync", __name__)
 
@@ -101,7 +102,7 @@ async def addon_content_sync(
         mal_id = resolved["mal_id"]
         current_episode = resolved["episode"]
 
-        print(
+        logging.info(
             f"Cinemeta resolved: "
             f"{content_id} -> "
             f"MAL {mal_id} episode {current_episode} "
@@ -117,9 +118,7 @@ async def addon_content_sync(
 
         if mal_id is None:
             return await respond_with(
-                _create_sync_response(
-                    status=UpdateStatus.INVALID_ID
-                ),
+                _create_sync_response(status=UpdateStatus.INVALID_ID),
                 cache_max_age=config.CONTENT_SYNC_ON_INVALID_DURATION,
                 stale_revalidate=config.CONTENT_SYNC_ON_INVALID_DURATION,
                 stale_error=config.CONTENT_SYNC_ON_INVALID_DURATION,
@@ -158,11 +157,7 @@ async def addon_content_sync(
             sync_unlisted=track_unlisted_anime,
         )
 
-        return await respond_with(
-            _create_sync_response(
-                status=update_status
-            )
-        )
+        return await respond_with(_create_sync_response(status=update_status))
 
     except (
         BadRequestError,

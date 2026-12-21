@@ -102,6 +102,7 @@ async def addon_catalog(
             )
 
         filtered_anime_list = mal_service.filter_anime(anime_list, genre)
+        await mal_service.prefetch_imdb_ids(filtered_anime_list)
         return await respond_with(
             {
                 "metas": [

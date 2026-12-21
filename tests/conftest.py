@@ -4,9 +4,23 @@ from mal import Anime as MalAnime, WatchStatus
 from kitsu import Anime as KitsuAnime
 import pytest
 import pytest_asyncio
+import requests
+
+import app.services.cinemeta_resolver as cinemeta_resolver
 from app.factory import create_app
 from app.services.kitsu_service import KitsuService
 from app.services.mal_service import MalService
+
+
+@pytest.fixture(autouse=True)
+def _offline_cinemeta_resolver(monkeypatch):
+    """Keep tests off the network: resolver lookups fail fast as "unreachable"."""
+
+    def _no_network(url, *_args, **_kwargs):
+        raise requests.RequestException(f"network disabled in tests: {url}")
+
+    monkeypatch.setattr(cinemeta_resolver, "_http_get_json", _no_network)
+    cinemeta_resolver.MAL_IMDB_CACHE.clear()
 
 
 class MockMalService(MalService):
