@@ -280,6 +280,7 @@ class MalService:
                 title.japanese,
             ],
             "year": anime.start_date.year if anime.start_date else None,
+            "start_date": anime.start_date,
             "media_type": str(anime.media_type or "").strip().lower(),
         }
 

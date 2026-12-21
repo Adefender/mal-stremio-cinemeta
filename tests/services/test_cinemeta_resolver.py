@@ -18,6 +18,7 @@ from app.services.cinemeta_resolver import (
     resolve_mal_to_imdb,
     resolve_many,
     title_similarity,
+    titles_belong_to_series,
 )
 
 ANIME_META = {"country": "Japan", "language": "Japanese", "genres": ["Animation"]}
@@ -31,6 +32,8 @@ class FakeWeb:
         self.cinemeta = {}  # (kind, imdb_id) -> meta dict
         self.tvmaze = {}  # tvdb id -> imdb id
         self.wikidata = {}  # mal id -> imdb id
+        self.mal = {}  # mal id -> MAL API anime details
+        self.mal_down = False
         self.cinemeta_down = False
         self.calls = []
 
@@ -52,6 +55,11 @@ class FakeWeb:
             imdb_id = self.tvmaze.get(int(params["thetvdb"]))
             return {"externals": {"imdb": imdb_id}} if imdb_id else None
 
+        if "myanimelist" in url:
+            if self.mal_down:
+                raise requests.RequestException("down")
+            return self.mal.get(int(re.search(r"/anime/(\d+)", url).group(1)))
+
         if "wikidata" in url:
             asked = [int(m) for m in re.findall(r'"(\d+)"', data["query"])]
             rows = [
@@ -69,6 +77,7 @@ def web(monkeypatch):
     fake = FakeWeb()
     monkeypatch.setattr(resolver, "_http_get_json", fake)
     monkeypatch.setattr(resolver, "JIKAN_DELAY", 0)
+    monkeypatch.setenv("MAL_ID", "test-client-id")
 
     for cache in (
         resolver.MAL_IMDB_CACHE,
@@ -77,6 +86,7 @@ def web(monkeypatch):
         resolver.TVMAZE_CACHE,
         resolver.WIKIDATA_CACHE,
         resolver.JIKAN_CACHE,
+        resolver.MAL_DETAILS_CACHE,
     ):
         cache.clear()
 
@@ -393,3 +403,198 @@ def test_resolve_many_batches_wikidata(web):
 
     assert result == {10: "tt0000010", 11: None}
     assert sum("wikidata" in call for call in web.calls) == 1
+
+
+# ------------------------------------------------------------
+# ONA / OVA -> original series through MAL relations
+# ------------------------------------------------------------
+
+
+def mal_details(
+    mal_id, title, media_type, start_date, en=None, synonyms=(), related=()
+):
+    return {
+        "id": mal_id,
+        "title": title,
+        "alternative_titles": {"en": en, "synonyms": list(synonyms)},
+        "media_type": media_type,
+        "start_date": start_date,
+        "related_anime": [
+            {"node": {"id": rid, "title": ""}, "relation_type": rtype}
+            for rid, rtype in related
+        ],
+    }
+
+
+@pytest.fixture
+def apothecary(web, monkeypatch):
+    """MAL 65119 (chibi ONA) -> 'other' -> 61987 (TV season 3, in Fribb)."""
+    monkeypatch.setitem(resolver.MAL_INDEX, 61987, "tt26743760")
+    web.cinemeta[("series", "tt26743760")] = {
+        "name": "The Apothecary Diaries",
+        "releaseInfo": "2023-",
+        **ANIME_META,
+    }
+    web.mal[65119] = mal_details(
+        65119,
+        "Maomao no Hitorigoto 3rd Season",
+        "ona",
+        "2026-10-05",
+        synonyms=["The Apothecary Diaries Chibi Anime", "Maomao's Monologue Season 3"],
+        related=[(60749, "prequel"), (61987, "other")],
+    )
+    web.mal[60749] = mal_details(
+        60749, "Maomao no Hitorigoto 2nd Season", "ona", "2025-01-10"
+    )
+    web.mal[61987] = mal_details(
+        61987,
+        "Kusuriya no Hitorigoto 3rd Season",
+        "tv",
+        "2026-10-03",
+        en="The Apothecary Diaries Season 3",
+    )
+    return web
+
+
+def resolve_chibi():
+    return resolve_mal_to_imdb(
+        65119,
+        title="Maomao no Hitorigoto 3rd Season",
+        alt_titles=[
+            "The Apothecary Diaries Chibi Anime",
+            "Maomao's Monologue Season 3",
+        ],
+        start_date="2026-10-05",
+        media_type="ona",
+    )
+
+
+@pytest.mark.parametrize(
+    "entry, series, expected",
+    [
+        (["The Apothecary Diaries Chibi Anime"], ["The Apothecary Diaries"], True),
+        (["Hotaru no Yomeiri: Choitashi"], ["Hotaru no Yomeiri"], True),
+        (["Maomao's Monologue Season 3"], ["Kusuriya no Hitorigoto 3rd Season"], False),
+        (["Sakamoto Days Special"], ["Sakamoto Days Season 2"], True),
+        (["Hello! Pikmin"], ["Pikmin"], False),
+        (["Super Mario Collab CM"], ["Mario"], False),
+    ],
+)
+def test_titles_belong_to_series(entry, series, expected):
+    assert titles_belong_to_series(entry, series) is expected
+
+
+@pytest.mark.usefixtures("apothecary")
+def test_chibi_ona_maps_to_original_series():
+    assert resolve_chibi() == "tt26743760"
+    assert "other of MAL 61987" in resolver.MAL_IMDB_CACHE.get(65119)[1]
+
+
+def test_ona_with_own_imdb_entry_keeps_it(apothecary):
+    apothecary.suggestions["the apothecary diaries chibi anime"] = [
+        suggestion("tt99999999", "The Apothecary Diaries Chibi Anime", 2026)
+    ]
+    apothecary.cinemeta[("series", "tt99999999")] = {
+        "name": "The Apothecary Diaries Chibi Anime",
+        **ANIME_META,
+    }
+
+    assert resolve_chibi() == "tt99999999"
+
+
+def test_relation_with_unrelated_title_is_rejected(web, monkeypatch):
+    """An 'other' relation (e.g. a collaboration) to a differently named show."""
+    monkeypatch.setitem(resolver.MAL_INDEX, 2, "tt0000002")
+    web.cinemeta[("series", "tt0000002")] = {"name": "Other Show", **ANIME_META}
+    web.mal[1] = mal_details(
+        1, "Collab Shorts", "ona", "2026-10-01", related=[(2, "other")]
+    )
+    web.mal[2] = mal_details(2, "Other Show", "tv", "2020-01-01")
+
+    assert (
+        resolve_mal_to_imdb(
+            1, title="Collab Shorts", start_date="2026-10-01", media_type="ona"
+        )
+        is None
+    )
+
+
+def test_related_series_that_started_later_is_rejected(web, monkeypatch):
+    monkeypatch.setitem(resolver.MAL_INDEX, 2, "tt0000002")
+    web.cinemeta[("series", "tt0000002")] = {"name": "Big Show", **ANIME_META}
+    web.mal[1] = mal_details(
+        1, "Big Show Pilot", "ona", "2025-01-01", related=[(2, "other")]
+    )
+    web.mal[2] = mal_details(2, "Big Show", "tv", "2026-04-01")
+
+    assert (
+        resolve_mal_to_imdb(
+            1, title="Big Show Pilot", start_date="2025-01-01", media_type="ona"
+        )
+        is None
+    )
+
+
+def test_related_movie_is_not_used(web, monkeypatch):
+    monkeypatch.setitem(resolver.MAL_INDEX, 2, "tt0000002")
+    web.cinemeta[("series", "tt0000002")] = {"name": "Big Show", **ANIME_META}
+    web.mal[1] = mal_details(
+        1, "Big Show Shorts", "ona", "2026-01-01", related=[(2, "parent_story")]
+    )
+    web.mal[2] = mal_details(2, "Big Show", "movie", "2020-01-01")
+
+    assert (
+        resolve_mal_to_imdb(
+            1, title="Big Show Shorts", start_date="2026-01-01", media_type="ona"
+        )
+        is None
+    )
+
+
+def test_relations_are_followed_through_a_previous_ona(web, monkeypatch):
+    """Chibi season 2 -> prequel chibi season 1 -> 'other' -> TV series."""
+    monkeypatch.setitem(resolver.MAL_INDEX, 3, "tt0000003")
+    web.cinemeta[("series", "tt0000003")] = {"name": "Big Show", **ANIME_META}
+    web.mal[1] = mal_details(
+        1, "Big Show Chibi 2", "ona", "2026-01-01", related=[(2, "prequel")]
+    )
+    web.mal[2] = mal_details(
+        2, "Big Show Chibi", "ona", "2024-01-01", related=[(3, "other")]
+    )
+    web.mal[3] = mal_details(3, "Big Show", "tv", "2023-01-01")
+
+    assert (
+        resolve_mal_to_imdb(
+            1, title="Big Show Chibi 2", start_date="2026-01-01", media_type="ona"
+        )
+        == "tt0000003"
+    )
+
+
+def test_tv_entries_do_not_follow_relations(apothecary):
+    assert (
+        resolve_mal_to_imdb(
+            65119,
+            title="Maomao no Hitorigoto 3rd Season",
+            alt_titles=["The Apothecary Diaries Chibi Anime"],
+            start_date="2026-10-05",
+            media_type="tv",
+        )
+        is None
+    )
+    assert not any("myanimelist" in call for call in apothecary.calls)
+
+
+def test_mal_outage_is_not_cached(apothecary):
+    apothecary.mal_down = True
+    assert resolve_chibi() is None
+    assert resolver.MAL_IMDB_CACHE.get(65119) is None
+
+    apothecary.mal_down = False
+    assert resolve_chibi() == "tt26743760"
+
+
+@pytest.mark.usefixtures("apothecary")
+def test_no_mal_client_id_keeps_mal_fallback(monkeypatch):
+    monkeypatch.delenv("MAL_ID")
+    assert resolve_chibi() is None

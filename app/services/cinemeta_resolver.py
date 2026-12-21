@@ -21,6 +21,7 @@ keeps its ``mal:<id>`` ID.
 
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -46,6 +47,8 @@ JIKAN_ANIME_URL = "https://api.jikan.moe/v4/anime/{mal_id}"
 IMDB_SUGGESTION_URL = "https://v3.sg.media-imdb.com/suggestion/x/{query}.json"
 TVMAZE_TVDB_LOOKUP_URL = "https://api.tvmaze.com/lookup/shows"
 WIKIDATA_SPARQL_URL = "https://query.wikidata.org/sparql"
+MAL_ANIME_URL = "https://api.myanimelist.net/v2/anime/{mal_id}"
+MAL_DETAIL_FIELDS = "alternative_titles,start_date,media_type,related_anime"
 
 SHIKIMORI_MAX_CANDIDATES = 5
 SHIKIMORI_DELAY = 0.5
@@ -70,6 +73,13 @@ MOVIE_TYPES = {"movie"}
 # promo videos and recap/TV specials rarely have their own IMDb entry and
 # title search mostly finds something unrelated for them.
 NO_TITLE_SEARCH_TYPES = {"music", "cm", "pv", "tv_special"}
+# MAL media types that, when they have no IMDb entry of their own, are mapped
+# to the original series they belong to (chibi spin-offs, extra episodes,
+# OVAs that continue a TV show...). The link must be a MAL relation.
+RELATION_MAPPED_TYPES = {"ona", "ova"}
+# MAL relation types followed from such an entry, most direct first.
+RELATION_FOLLOW_TYPES = ("parent_story", "full_story", "other", "prequel")
+RELATION_MAX_DEPTH = 2
 
 IMDB_SERIES_KINDS = {"tvSeries", "tvMiniSeries"}
 IMDB_MOVIE_KINDS = {"movie", "tvMovie", "video"}
@@ -142,6 +152,7 @@ IMDB_SUGGESTION_CACHE = _TTLCache()
 CINEMETA_META_CACHE = _TTLCache()
 TVMAZE_CACHE = _TTLCache()
 WIKIDATA_CACHE = _TTLCache()
+MAL_DETAILS_CACHE = _TTLCache()
 
 
 SESSION = requests.Session()
@@ -155,7 +166,15 @@ SESSION.headers.update(
 )
 
 
-def _http_get_json(url, params=None, retries=3, timeout=20, method="GET", data=None):
+def _http_get_json(
+    url,
+    params=None,
+    retries=3,
+    timeout=20,
+    method="GET",
+    data=None,
+    headers=None,
+):
     """
     GET (or POST) JSON with small retries.
 
@@ -169,6 +188,7 @@ def _http_get_json(url, params=None, retries=3, timeout=20, method="GET", data=N
                 url,
                 params=params,
                 data=data,
+                headers=headers,
                 timeout=timeout,
             )
 
@@ -945,6 +965,192 @@ def _cache_result(mal_id, imdb_id, method):
     return imdb_id
 
 
+def _iso_date(value):
+    """MAL start date as an ISO-like string ("2026-10" / "2026-10-05"), or None."""
+    if not value:
+        return None
+    if isinstance(value, date):
+        return value.isoformat()
+    value = str(value).strip()
+    return value if re.match(r"\d{4}", value) else None
+
+
+def _get_mal_details(mal_id):
+    """
+    MAL API details (titles, start date, media type, relations) for an anime.
+
+    Returns None when no MAL client ID is configured or MAL has no such anime.
+    Raises requests.RequestException when MAL cannot be reached.
+    """
+    client_id = os.environ.get("MAL_ID")
+
+    if not client_id:
+        return None
+
+    cached = MAL_DETAILS_CACHE.get(mal_id, _TTLCache._MISSING)
+
+    if cached is not _TTLCache._MISSING:
+        return cached
+
+    data = _http_get_json(
+        MAL_ANIME_URL.format(mal_id=mal_id),
+        params={"fields": MAL_DETAIL_FIELDS},
+        headers={"X-MAL-CLIENT-ID": client_id},
+        retries=2,
+        timeout=10,
+    )
+
+    if not isinstance(data, dict) or not data.get("id"):
+        data = None
+
+    MAL_DETAILS_CACHE.set(mal_id, data, LOOKUP_TTL)
+    return data
+
+
+def _mal_titles(details):
+    alt = details.get("alternative_titles") or {}
+    return _unique([alt.get("en"), details.get("title"), *(alt.get("synonyms") or [])])
+
+
+def titles_belong_to_series(entry_titles, series_titles):
+    """
+    True when an entry's title says it is part of a series: after removing
+    season / part markers, a title matches closely or starts with the
+    series title ("The Apothecary Diaries Chibi Anime" -> "The Apothecary
+    Diaries", "Hotaru no Yomeiri: Choitashi" -> "Hotaru no Yomeiri").
+    """
+    entry_bases = [_strip_sequel(t) for t in entry_titles if _is_mostly_latin(t)]
+    series_bases = [_strip_sequel(t) for t in series_titles if _is_mostly_latin(t)]
+
+    for entry in entry_bases:
+        for series in series_bases:
+            if not entry or not series:
+                continue
+            if title_similarity(entry, series) >= MIN_TITLE_SCORE_SEQUEL_BASE:
+                return True
+            if len(series) >= 6 and entry.startswith(series + " "):
+                return True
+
+    return False
+
+
+def _resolve_via_relations(mal_id, titles, year, start_date):
+    """
+    Map an ONA / OVA to the IMDb ID of the original series it belongs to.
+
+    Walks MAL relations (parent story, full story, other, prequel) up to
+    RELATION_MAX_DEPTH steps. A related entry is accepted when it is a
+    series (not a movie / music video ...), started no later than this
+    entry, resolves to an IMDb ID Cinemeta serves as a series that started
+    no later than this entry, and its titles match this entry's base title.
+
+    Returns (imdb_id, why). why is "MAL unreachable" when the walk could not
+    be completed.
+    """
+    seen = {mal_id}
+    frontier = [mal_id]
+
+    for _ in range(RELATION_MAX_DEPTH):
+        next_frontier = []
+
+        for current in frontier:
+            try:
+                details = _get_mal_details(current)
+            except requests.RequestException as error:
+                logger.info(f"MAL details failed for {current}: {error}")
+                return None, "MAL unreachable"
+
+            if not details:
+                continue
+
+            relations = sorted(
+                (
+                    r
+                    for r in details.get("related_anime") or []
+                    if r.get("relation_type") in RELATION_FOLLOW_TYPES
+                ),
+                key=lambda r: RELATION_FOLLOW_TYPES.index(r["relation_type"]),
+            )
+
+            for relation in relations:
+                related_id = (relation.get("node") or {}).get("id")
+
+                if not related_id or related_id in seen:
+                    continue
+
+                seen.add(related_id)
+
+                try:
+                    related = _get_mal_details(related_id)
+                except requests.RequestException as error:
+                    logger.info(f"MAL details failed for {related_id}: {error}")
+                    return None, "MAL unreachable"
+
+                if not related:
+                    continue
+
+                related_type = str(related.get("media_type") or "").lower()
+
+                if related_type in MOVIE_TYPES or related_type in NO_TITLE_SEARCH_TYPES:
+                    continue
+
+                related_start = _iso_date(related.get("start_date"))
+
+                if start_date and related_start and related_start > start_date:
+                    continue
+
+                related_titles = _mal_titles(related)
+                imdb_id = _resolve_related(related_id, related, related_titles)
+
+                if imdb_id:
+                    ok, meta = _verify_on_cinemeta(imdb_id, "tv")
+                    meta_year = _meta_year(meta)
+
+                    if (
+                        ok
+                        and not (year and meta_year and meta_year > year)
+                        and titles_belong_to_series(
+                            titles, [*related_titles, (meta or {}).get("name")]
+                        )
+                    ):
+                        return imdb_id, (
+                            f"{relation['relation_type']} of MAL {related_id}"
+                        )
+
+                if related_type in RELATION_MAPPED_TYPES:
+                    # e.g. the previous chibi season: follow its relations.
+                    next_frontier.append(related_id)
+
+        frontier = next_frontier
+
+        if not frontier:
+            break
+
+    return None, "no related series"
+
+
+def _resolve_related(related_id, details, titles):
+    """IMDb ID of a related entry without following its relations again."""
+    cached = MAL_IMDB_CACHE.get(related_id)
+
+    if cached is not None:
+        return cached[0]
+
+    imdb_id, method = _resolve_uncached(
+        related_id,
+        title=titles[0] if titles else None,
+        alt_titles=titles[1:],
+        media_type=details.get("media_type"),
+        start_date=details.get("start_date"),
+        follow_relations=False,
+    )
+
+    if imdb_id:
+        _cache_result(related_id, imdb_id, method)
+
+    return imdb_id
+
+
 def resolve_mal_to_imdb(
     mal_id,
     title=None,
@@ -960,6 +1166,7 @@ def resolve_mal_to_imdb(
     alt_titles:  more titles (romaji, synonyms, Japanese) used for search
     year:        start year on MAL (derived from start_date when missing)
     media_type:  MAL media type ("tv", "ona", "movie", ...)
+    start_date:  MAL start date (date or "YYYY-MM-DD"), used for relations
     """
     try:
         mal_id = int(mal_id)
@@ -971,23 +1178,44 @@ def resolve_mal_to_imdb(
     if cached is not None:
         return cached[0]
 
+    imdb_id, method = _resolve_uncached(
+        mal_id,
+        title=title,
+        year=year,
+        media_type=media_type,
+        alt_titles=alt_titles,
+        start_date=start_date,
+    )
+
+    if method is None:
+        # A lookup service was down: don't cache, retry next time.
+        logger.info(f"MAL {mal_id}: lookup service unreachable, not caching")
+        return None
+
+    return _cache_result(mal_id, imdb_id, method)
+
+
+def _resolve_uncached(
+    mal_id,
+    title=None,
+    year=None,
+    media_type=None,
+    alt_titles=None,
+    start_date=None,
+    follow_relations=True,
+):
+    """Returns (imdb_id, method). method is None when a service was down."""
     media_type = str(media_type or "").strip().lower() or None
+    start_date = _iso_date(start_date)
 
     if year is None and start_date:
-        try:
-            year = (
-                start_date.year
-                if isinstance(start_date, date)
-                else int(str(start_date)[:4])
-            )
-        except (TypeError, ValueError):
-            year = None
+        year = int(start_date[:4])
 
     # 1. Fribb
     imdb_id = MAL_INDEX.get(mal_id)
 
     if imdb_id:
-        return _cache_result(mal_id, imdb_id, "Fribb")
+        return imdb_id, "Fribb"
 
     record = MAL_RECORDS.get(mal_id) or {}
     tmdb_id = _fribb_tmdb_id(record, "movie" if media_type in MOVIE_TYPES else "tv")
@@ -998,7 +1226,7 @@ def resolve_mal_to_imdb(
         ok, _ = _verify_on_cinemeta(candidate_id, media_type, tmdb_id)
 
         if ok:
-            return _cache_result(mal_id, candidate_id, "Wikidata")
+            return candidate_id, "Wikidata"
 
         unreachable |= ok is None
 
@@ -1024,13 +1252,13 @@ def resolve_mal_to_imdb(
             ok, _ = _verify_on_cinemeta(bridged, media_type, tmdb_id)
 
             if ok:
-                return _cache_result(mal_id, bridged, via)
+                return bridged, via
 
             unreachable |= ok is None
 
     # 4. Title search
     if media_type in NO_TITLE_SEARCH_TYPES:
-        return _cache_result(mal_id, None, f"no title search for {media_type}")
+        return None, f"no title search for {media_type}"
 
     titles = _unique([title, *(alt_titles or [])])
 
@@ -1043,19 +1271,30 @@ def resolve_mal_to_imdb(
         if not titles:
             # Don't cache: Jikan may just be down.
             logger.info(f"MAL {mal_id}: no title available")
-            return None
+            return None, None
 
     imdb_id, why = _search_by_title(mal_id, titles, year, media_type, tmdb_id)
 
     if imdb_id:
-        return _cache_result(mal_id, imdb_id, why)
+        return imdb_id, why
 
-    if unreachable or why == "Cinemeta unreachable":
-        # Cinemeta was down for an otherwise good candidate: retry later.
-        logger.info(f"MAL {mal_id}: Cinemeta unreachable, not caching")
-        return None
+    unreachable |= why == "Cinemeta unreachable"
 
-    return _cache_result(mal_id, None, why)
+    # 5. ONA / OVA without an IMDb entry of its own: the original series
+    if follow_relations and media_type in RELATION_MAPPED_TYPES:
+        related_id, related_why = _resolve_via_relations(
+            mal_id, titles, year, start_date
+        )
+
+        if related_id:
+            return related_id, related_why
+
+        unreachable |= related_why == "MAL unreachable"
+
+    if unreachable:
+        return None, None
+
+    return None, why
 
 
 def resolve_many(entries):
