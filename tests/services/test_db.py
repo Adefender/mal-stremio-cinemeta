@@ -3,9 +3,11 @@ from unittest.mock import patch
 
 import mongomock
 import pytest
+import requests
 
 from app.db.mongo import _MongoBackend
 from app.db.sqlite import _SQLiteBackend
+from app.services import db as db_service
 from app.services.db import get_user, get_valid_user, store_user
 from config import Config
 
@@ -121,8 +123,12 @@ def test_invalid_mal_session(mock_get_user):
     assert not user
 
 
+@patch(
+    "app.services.db.MyAnimeListAPI.refresh_token",
+    side_effect=requests.HTTPError("rejected"),
+)
 @patch("app.services.db.get_user")
-def test_invalid_mal_session_expired(mock_get_user):
+def test_invalid_mal_session_expired(mock_get_user, mock_refresh):
     mock_get_user.return_value = {
         "uid": "123",
         "access_token": "123",
@@ -133,3 +139,97 @@ def test_invalid_mal_session_expired(mock_get_user):
     user, error = get_valid_user("123")
     assert error == "MAL session expired. Please refresh or login again."
     assert not user
+    # The next request doesn't ask MAL again right away.
+    get_valid_user("123")
+    mock_refresh.assert_called_once()
+
+
+# ── Automatic renewal ─────────────────────────────────────────────────────────
+
+NEW_TOKENS = {"access_token": "new", "refresh_token": "new_r", "expires_in": 1000}
+
+
+@pytest.fixture(autouse=True)
+def _no_renewal_delay():
+    db_service._renew_after.clear()
+
+
+def _store_aged(backend, seconds):
+    backend.store_user(
+        {
+            "id": "123",
+            "access_token": "old",
+            "refresh_token": "old_r",
+            "expires_in": 1000,
+            "last_updated": datetime.datetime.utcnow()
+            - datetime.timedelta(seconds=seconds),
+            "catalogs": ["watching"],
+            "track_unlisted_anime": True,
+        }
+    )
+
+
+@pytest.mark.parametrize("age", [600, 5000])
+def test_session_renewed_and_settings_kept(backend, age):
+    _store_aged(backend, age)
+    with (
+        patch("app.services.db.db_backend", backend),
+        patch(
+            "app.services.db.MyAnimeListAPI.refresh_token", return_value=NEW_TOKENS
+        ) as refresh,
+    ):
+        user, error = get_valid_user("123")
+        assert (user["access_token"], error) == ("new", None)
+        get_valid_user("123")
+    refresh.assert_called_once_with("old_r")
+    stored = backend.get_user("123")
+    assert stored["refresh_token"] == "new_r"
+    assert stored["catalogs"] == ["watching"]
+    assert stored["track_unlisted_anime"] is True
+
+
+def test_fresh_session_not_renewed(backend):
+    _store_aged(backend, 100)
+    with (
+        patch("app.services.db.db_backend", backend),
+        patch("app.services.db.MyAnimeListAPI.refresh_token") as refresh,
+    ):
+        assert get_valid_user("123")[0]["access_token"] == "old"
+    refresh.assert_not_called()
+
+
+def test_failed_early_renewal_keeps_working(backend):
+    _store_aged(backend, 600)
+    with (
+        patch("app.services.db.db_backend", backend),
+        patch(
+            "app.services.db.MyAnimeListAPI.refresh_token",
+            side_effect=requests.ConnectionError(),
+        ),
+    ):
+        user, error = get_valid_user("123")
+    assert (user["access_token"], error) == ("old", None)
+
+
+def test_renewed_by_another_request(backend):
+    _store_aged(backend, 5000)
+
+    def lose_the_race(_token):
+        backend.store_user(
+            {
+                "id": "123",
+                **NEW_TOKENS,
+                "access_token": "other",
+                "last_updated": datetime.datetime.utcnow(),
+            }
+        )
+        raise requests.HTTPError("already used")
+
+    with (
+        patch("app.services.db.db_backend", backend),
+        patch(
+            "app.services.db.MyAnimeListAPI.refresh_token", side_effect=lose_the_race
+        ),
+    ):
+        user, error = get_valid_user("123")
+    assert (user["access_token"], error) == ("other", None)

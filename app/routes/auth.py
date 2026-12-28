@@ -6,7 +6,7 @@ from werkzeug.utils import redirect
 
 from app.routes import mal_client
 from app.routes.utils import handle_auth_error
-from app.services.db import store_user
+from app.services.db import get_user, store_user
 
 auth_blueprint = Blueprint("auth", __name__)
 
@@ -100,8 +100,12 @@ async def refresh_token():
         return redirect(url_for("ui.index"))
 
     try:
-        user_auth_data = mal_client.refresh_token(user_session["refresh_token"])
-        user_details = {
+        # The stored token is the newest: the addon renews it without this session.
+        user = get_user(user_session["uid"]) or {}
+        user_auth_data = mal_client.refresh_token(
+            user.get("refresh_token") or user_session["refresh_token"]
+        )
+        user_details = {key: value for key, value in user.items() if key != "_id"} | {
             "id": user_session["uid"],
             "access_token": user_auth_data["access_token"],
             "refresh_token": user_auth_data["refresh_token"],
@@ -122,6 +126,9 @@ async def refresh_token():
         await flash("MyAnimeList session refreshed.", "success")
         return redirect(url_for("ui.index"))
     except requests.HTTPError as e:
+        if e.response is not None and e.response.status_code in (400, 401):
+            # MAL no longer accepts it: only a new login helps, so offer that.
+            session.pop("user")
         return await handle_auth_error(e)
 
 
