@@ -9,10 +9,10 @@ on:
       - dev
 
 env:
-  SECRET_KEY: ${{ secrets.SECRET_KEY }}
+  SECRET_KEY: ${{ secrets.SECRET_KEY || 'only-for-tests' }}
   MONGO_URI: ${{ secrets.MONGO_URI }}
-  MAL_ID: ${{ secrets.MAL_ID }}
-  MAL_SECRET: ${{ secrets.MAL_SECRET }}
+  MAL_ID: ${{ secrets.MAL_ID || 'test' }}
+  MAL_SECRET: ${{ secrets.MAL_SECRET || 'test' }}
   UV_CACHE_DIR: /tmp/.uv-cache
 
 jobs:
