@@ -2,6 +2,7 @@ import ast
 import asyncio
 import os
 import re
+import time
 import urllib.parse
 from typing import Optional, cast, get_args
 
@@ -27,12 +28,35 @@ from app.lib.content_sync import (
 )
 from app.lib.metadata import parse_background, to_stremio_genres
 from app.routes import manifest
-from app.services.cinemeta_resolver import resolve_mal_to_imdb, resolve_many
+from app.services.cinemeta_resolver import (
+    cached_imdb_id,
+    cinemeta_position,
+    resolve_mal_to_imdb,
+    resolve_many,
+)
 from config import Config
 
 MAL_CALLBACK_URL = f"{Config.PROTOCOL}://{Config.REDIRECT_URL}/callback"
 MAL_CLIENT_ID = os.environ.get("MAL_ID")
 MAL_CLIENT_SECRET = os.environ.get("MAL_SECRET")
+
+PROGRESS_LIST_URL = (
+    "https://api.myanimelist.net/v2/users/@me/animelist"
+    "?fields=list_status,num_episodes,media_type,start_date,alternative_titles"
+    "&sort=list_updated_at&nsfw=true&limit=1000"
+)
+PROGRESS_MAX_PAGES = 10
+# Time spent on finding IMDb IDs per request. The rest is done on the next one.
+PROGRESS_LOOKUP_SECONDS = 6
+PROGRESS_LOOKUP_CHUNK = 40
+# Shows being watched get their IDs first.
+PROGRESS_STATUS_ORDER = [
+    "watching",
+    "plan_to_watch",
+    "on_hold",
+    "completed",
+    "dropped",
+]
 
 
 class MalService:
@@ -125,6 +149,90 @@ class MalService:
             status=status,
             nsfw=nsfw,
         )
+
+    async def get_progress(self, *, token: str) -> tuple[list[dict], int]:
+        """
+        The user's whole list with watched and total episodes per entry
+        :param token: The user's access token
+        :return: The entries, and how many still need an IMDb ID lookup
+        """
+        if not self._client:
+            raise RuntimeError("MAL client not initialized")
+
+        items: list[dict] = []
+        for page in range(PROGRESS_MAX_PAGES):
+            # Not through get_user_anime_list: that stops at 200 entries and
+            # asks for every detail of each anime.
+            data = await self._client._get(
+                f"{PROGRESS_LIST_URL}&offset={page * 1000}", token=token
+            )
+            items += data.get("data", [])
+            if not data.get("paging", {}).get("next"):
+                break
+
+        listed = [
+            (Anime(item["node"]), item["list_status"])
+            for item in items
+            if item.get("node", {}).get("id") and item.get("list_status")
+        ]
+        await self._lookup_imdb_ids(listed)
+
+        entries = []
+        pending = 0
+        for anime, status in listed:
+            known, imdb_id = cached_imdb_id(anime.id)
+            pending += not known
+            args = self._imdb_lookup_args(anime)
+            season, offset = cinemeta_position(
+                anime.id,
+                imdb_id,
+                [args["title"], anime.title.canonical],
+                args["media_type"],
+            )
+            entries.append(
+                {
+                    "malId": int(anime.id),
+                    "imdbId": imdb_id,
+                    # The name the catalogs show for this entry.
+                    "title": args["title"],
+                    "season": season,
+                    "offset": offset,
+                    "watched": status.get("num_episodes_watched") or 0,
+                    # MAL says 0 when it doesn't know the number yet.
+                    "total": anime.num_episodes or None,
+                    "status": status.get("status"),
+                    "updatedAt": status.get("updated_at"),
+                }
+            )
+        return entries, pending
+
+    async def _lookup_imdb_ids(self, listed: list[tuple[Anime, dict]]) -> None:
+        """Finds missing IMDb IDs for as long as one request may take."""
+
+        def order(item: tuple[Anime, dict]) -> int:
+            status = item[1].get("status")
+            if status in PROGRESS_STATUS_ORDER:
+                return PROGRESS_STATUS_ORDER.index(status)
+            return len(PROGRESS_STATUS_ORDER)
+
+        missing = [
+            self._imdb_lookup_args(anime)
+            for anime, _ in sorted(listed, key=order)
+            if not cached_imdb_id(anime.id)[0]
+        ]
+        deadline = time.monotonic() + PROGRESS_LOOKUP_SECONDS
+
+        for start in range(0, len(missing), PROGRESS_LOOKUP_CHUNK):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            chunk = missing[start : start + PROGRESS_LOOKUP_CHUNK]
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(resolve_many, chunk), remaining
+                )
+            except TimeoutError:
+                break
 
     async def get_seasonal_anime_list(
         self,
