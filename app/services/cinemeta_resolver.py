@@ -1297,6 +1297,70 @@ def _resolve_uncached(
     return None, why
 
 
+def cached_imdb_id(mal_id):
+    """(known, imdb_id) without any lookup. known is False when undecided."""
+    mal_id = int(mal_id)
+
+    if mal_id in MAL_INDEX:
+        return True, MAL_INDEX[mal_id]
+
+    cached = MAL_IMDB_CACHE.get(mal_id)
+    return cached is not None, cached[0] if cached else None
+
+
+def cinemeta_position(mal_id, imdb_id, titles, media_type=None):
+    """
+    Where a MAL entry sits inside its Cinemeta series: (season, offset).
+    Episode N of the entry is episode N + offset of that season.
+
+    season is "all" for one entry that spans every season, like One Piece. It
+    is None when it isn't known, such as for spin-offs mapped to their
+    original series: better no answer than another season's.
+    """
+    mal_id = int(mal_id)
+    record = MAL_RECORDS.get(mal_id) or {}
+    # Cinemeta follows TVDB's seasons, so TMDB's number is no help here.
+    season = _tvdb_season(record)
+
+    if season is not None:
+        offset = (record.get("episode_offset") or {}).get("tvdb")
+        return (season, offset or 0) if season else (None, 0)
+
+    _, method = MAL_IMDB_CACHE.get(mal_id) or (None, "")
+
+    if not imdb_id or media_type not in {"tv", "ona"} or " of MAL " in method:
+        return None, 0
+
+    others = [
+        other
+        for other in IMDB_INDEX.get(imdb_id, [])
+        if other.get("mal_id") != mal_id and other.get("type") in {"TV", "ONA"}
+    ]
+
+    if mal_id in MAL_INDEX:
+        return (None if others else "all"), 0
+
+    titles = [_normalize_title(title) for title in titles if title]
+
+    # "Part 2" is the second half of a season, not season 2.
+    if any(re.search(r"\b(part|cour)\b", title) for title in titles):
+        return None, 0
+
+    for title in titles:
+        _, number = parse_sequel(title)
+        if number:
+            return number, 0
+
+    # Only a show Fribb doesn't know at all is taken to be a first season.
+    return (None if others else 1), 0
+
+
+def _tvdb_season(record):
+    season = record.get("season")
+    number = season.get("tvdb") if isinstance(season, dict) else None
+    return number if isinstance(number, int) else None
+
+
 def resolve_many(entries):
     """
     Resolve many MAL entries in parallel and warm the cache, so later
