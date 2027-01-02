@@ -397,7 +397,9 @@ def _get_episode_offset(record):
     if offset.get("tvdb") is not None:
         return offset["tvdb"]
 
-    if offset.get("tmdb") is not None:
+    # TMDB often counts on through what TVDB splits into seasons, so its offset
+    # only belongs to its own season number.
+    if offset.get("tmdb") is not None and _tvdb_season(record) is None:
         return offset["tmdb"]
 
     return 0
@@ -1536,6 +1538,29 @@ def _resolve_anidb_to_mal(anidb_id, title):
         return mal_id
 
     return None
+
+
+def mal_id_of_episode(imdb_id, season=None, episode=1):
+    """
+    The MAL entry an episode belongs to, or a film's (no season). None when
+    that isn't certain.
+    """
+    if season is not None:
+        resolved = resolve_cinemeta_episode(f"{imdb_id}:{season}:{episode}")
+        if resolved:
+            return resolved["mal_id"]
+
+    records = [r for r in IMDB_INDEX.get(imdb_id, []) if r.get("mal_id")]
+    main = [
+        r
+        for r in records
+        if (r.get("type") in {"TV", "ONA"}) == (season is not None)
+        # A known season would have matched above, if it was this one.
+        and (season is None or _tvdb_season(r) is None)
+    ]
+    if season == 0 or len(main) != 1:
+        return None
+    return int(main[0]["mal_id"])
 
 
 def resolve_cinemeta_episode(content_id):

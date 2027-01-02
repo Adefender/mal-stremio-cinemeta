@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import logging
 import os
 import re
 import time
@@ -26,6 +27,7 @@ from app.lib.content_sync import (
     determine_watch_dates,
     handle_current_status,
 )
+from app.lib.mal_page import to_list_entry, to_page
 from app.lib.metadata import parse_background, to_stremio_genres
 from app.routes import manifest
 from app.services.cinemeta_resolver import (
@@ -46,6 +48,16 @@ PROGRESS_LIST_URL = (
     "&sort=list_updated_at&nsfw=true&limit=1000"
 )
 PROGRESS_MAX_PAGES = 10
+ANIME_URL = "https://api.myanimelist.net/v2/anime"
+FORUM_URL = "https://api.myanimelist.net/v2/forum/topics"
+PAGE_FIELDS = (
+    "title,main_picture,pictures,alternative_titles,mean,rank,popularity,"
+    "num_list_users,num_favorites,synopsis,media_type,status,num_episodes,"
+    "average_episode_duration,genres,studios,source,rating,start_season,"
+    "start_date,end_date,videos,related_anime,recommendations,statistics,"
+    "opening_themes,ending_themes,my_list_status"
+)
+PAGE_DISCUSSIONS = 6
 # Time spent on finding IMDb IDs per request. The rest is done on the next one.
 PROGRESS_LOOKUP_SECONDS = 6
 PROGRESS_LOOKUP_CHUNK = 40
@@ -205,6 +217,55 @@ class MalService:
                 }
             )
         return entries, pending
+
+    async def get_page(self, *, token: str, mal_id: int) -> dict:
+        """What the page of an anime shows, with the user's own list entry."""
+        if not self._client:
+            raise RuntimeError("MAL client not initialized")
+
+        anime = await self._client._get(
+            f"{ANIME_URL}/{mal_id}", params={"fields": PAGE_FIELDS}, token=token
+        )
+        return to_page(anime, await self._get_discussions(token, anime["title"]))
+
+    async def _get_discussions(self, token: str, title: str) -> list[dict]:
+        """Episode discussions. MAL's forum can only be searched by words."""
+        prefix = f"{title} Episode"
+        try:
+            found = await self._client._get(
+                FORUM_URL, params={"q": prefix, "limit": 50}, token=token
+            )
+        except Exception as e:
+            # The page is fine without them.
+            logging.warning("MAL forum search failed: %s", type(e).__name__)
+            return []
+
+        return [
+            {
+                "id": topic["id"],
+                "title": topic["title"][len(title) :].strip(),
+                "posts": topic.get("number_of_posts") or 0,
+                "lastPostAt": topic.get("last_post_created_at"),
+            }
+            for topic in found.get("data", [])
+            # The search also finds other seasons.
+            if topic.get("title", "").startswith(prefix)
+        ][:PAGE_DISCUSSIONS]
+
+    async def edit_list_entry(self, *, token: str, mal_id: int, changes: dict) -> dict:
+        """
+        Adds the anime to the user's list, or changes its entry there
+        :param changes: MAL's own fields: status, score, num_watched_episodes
+        :return: The entry as it is now
+        """
+        if not self._client:
+            raise RuntimeError("MAL client not initialized")
+
+        return to_list_entry(
+            await self._client._put(
+                f"{ANIME_URL}/{mal_id}/my_list_status", data=changes, token=token
+            )
+        )
 
     async def _lookup_imdb_ids(self, listed: list[tuple[Anime, dict]]) -> None:
         """Finds missing IMDb IDs for as long as one request may take."""

@@ -598,3 +598,24 @@ def test_mal_outage_is_not_cached(apothecary):
 def test_no_mal_client_id_keeps_mal_fallback(monkeypatch):
     monkeypatch.delenv("MAL_ID")
     assert resolve_chibi() is None
+
+
+@pytest.mark.parametrize(
+    "season, offset, content_id, expected",
+    [
+        # The Apothecary Diaries: season 3 on TVDB, episodes 49-60 of TMDB's season 1.
+        ({"tvdb": 3, "tmdb": 1}, {"tmdb": 48}, "tt1:3:10", 10),
+        ({"tvdb": 3, "tmdb": 1}, {"tvdb": 12, "tmdb": 59}, "tt1:3:13", 1),
+        # Only TMDB's numbers are known.
+        ({"tmdb": 1}, {"tmdb": 12}, "tt1:1:13", 1),
+    ],
+)
+def test_episode_offset_belongs_to_its_season(
+    monkeypatch, season, offset, content_id, expected
+):
+    record = {"mal_id": 7, "type": "TV", "season": season, "episode_offset": offset}
+    monkeypatch.setattr(resolver, "IMDB_INDEX", {"tt1": [record]})
+
+    resolved = resolver.resolve_cinemeta_episode(content_id)
+
+    assert (resolved["mal_id"], resolved["episode"]) == (7, expected)
