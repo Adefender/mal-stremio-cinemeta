@@ -1,4 +1,5 @@
 from app.app import App
+from app.routes.anime import anime_bp
 from app.routes.auth import auth_blueprint
 from app.routes.catalog import catalog_bp
 from app.routes.content_sync import content_sync_bp
@@ -19,6 +20,7 @@ def create_app() -> App:
     app_.register_blueprint(meta_bp)
     app_.register_blueprint(content_sync_bp)
     app_.register_blueprint(progress_bp)
+    app_.register_blueprint(anime_bp)
     app_.register_blueprint(ui_bp)
 
     app_.mal = MalService()
